@@ -485,7 +485,7 @@ export function SettingsView({
           Static hosting ready
         </h2>
         <p>
-          Resonance compiles to a static Vite bundle in <span className="font-mono text-zinc-800 dark:text-zinc-200">dist/</span> with zero backend dependencies or API keys. Deployment headers and Cloudflare Pages instructions are included in <span className="font-mono text-zinc-800 dark:text-zinc-200">public/_headers</span>, <span className="font-mono text-zinc-800 dark:text-zinc-200">public/_redirects</span>, and <span className="font-mono text-zinc-800 dark:text-zinc-200">DEPLOYMENT.md</span>.
+          Resonance compiles to a static Vite bundle in <span className="font-mono text-zinc-800 dark:text-zinc-200">dist/</span> with zero backend dependencies or API keys. Deployment headers and Cloudflare instructions are included in <span className="font-mono text-zinc-800 dark:text-zinc-200">public/_headers</span> and <span className="font-mono text-zinc-800 dark:text-zinc-200">DEPLOYMENT.md</span>.
         </p>
       </section>
     </div>

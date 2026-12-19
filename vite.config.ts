@@ -27,6 +27,58 @@ export default defineConfig(() => {
           }
         },
       },
+      // Serves ONNX Runtime WASM/MJS files locally in dev and copies them into
+      // dist/ort/ for production so Kokoro loads matching binaries from the same
+      // origin without relying on an external CDN.
+      {
+        name: 'bundle-ort-wasm-assets',
+        configureServer(server) {
+          const ortDistDir = path.resolve(__dirname, 'node_modules/onnxruntime-web/dist');
+          const allowed = new Set([
+            'ort-wasm-simd-threaded.jsep.wasm',
+            'ort-wasm-simd-threaded.jsep.mjs',
+          ]);
+          server.middlewares.use('/ort', (req, res, next) => {
+            const rawPath = (req.url || '/').split('?')[0].replace(/^\/+/, '');
+            if (!allowed.has(rawPath)) {
+              next();
+              return;
+            }
+            const filePath = path.join(ortDistDir, rawPath);
+            if (!fs.existsSync(filePath)) {
+              next();
+              return;
+            }
+            res.setHeader(
+              'Content-Type',
+              rawPath.endsWith('.wasm')
+                ? 'application/wasm'
+                : 'text/javascript; charset=utf-8'
+            );
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            fs.createReadStream(filePath).pipe(res);
+          });
+        },
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const ortDistDir = path.resolve(__dirname, 'node_modules/onnxruntime-web/dist');
+          const outOrtDir = path.resolve(__dirname, 'dist/ort');
+          const files = [
+            'ort-wasm-simd-threaded.jsep.wasm',
+            'ort-wasm-simd-threaded.jsep.mjs',
+          ];
+          fs.mkdirSync(outOrtDir, {recursive: true});
+          for (const file of files) {
+            const src = path.join(ortDistDir, file);
+            if (!fs.existsSync(src)) {
+              throw new Error(`Missing required ONNX Runtime asset: ${src}`);
+            }
+            fs.copyFileSync(src, path.join(outOrtDir, file));
+          }
+        },
+      },
     ],
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.

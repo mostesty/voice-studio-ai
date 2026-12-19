@@ -1,0 +1,10 @@
+{
+  "name": "voice-studio-ai",
+  "main": "./worker.js",
+  "compatibility_date": "2026-12-18",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "none"
+  }
+}

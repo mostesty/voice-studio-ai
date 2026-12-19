@@ -7,6 +7,137 @@ import type {
 } from '../types/tts';
 
 const KOKORO_MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
+const FALLBACK_CDN_WASM_PATHS =
+  'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1/dist/';
+const STRICT_ASSET_EXT_RE = /\.(wasm|mjs|js|onnx|bin)(?:$|\?)/i;
+
+interface FetchFailureInfo {
+  url: string;
+  status: number | null;
+  statusText: string;
+  detail?: string;
+}
+
+let fetchWrapped = false;
+let lastFetchFailure: FetchFailureInfo | null = null;
+
+function extractRequestUrl(input: RequestInfo | URL): string {
+  if (typeof input === 'string') return input;
+  if (input instanceof URL) return input.href;
+  return input.url;
+}
+
+function formatFetchFailure(info: FetchFailureInfo): string {
+  const statusPart =
+    info.status !== null
+      ? `HTTP ${info.status}${info.statusText ? ` ${info.statusText}` : ''}`
+      : 'no HTTP response';
+  const detailPart = info.detail ? ` — ${info.detail}` : '';
+  return `Failed to fetch ${info.url} (${statusPart})${detailPart}`;
+}
+
+function installFetchDiagnostics(): void {
+  if (fetchWrapped || typeof globalThis.fetch !== 'function') return;
+  fetchWrapped = true;
+
+  const originalFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = async (
+    input: RequestInfo | URL,
+    init?: RequestInit
+  ): Promise<Response> => {
+    const rawUrl = extractRequestUrl(input);
+    let url = rawUrl;
+    try {
+      url = new URL(rawUrl, self.location.href).href;
+    } catch {
+      // Keep rawUrl if relative resolution fails
+    }
+
+    let response: Response;
+    try {
+      response = await originalFetch(input, init);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const failure: FetchFailureInfo = {
+        url,
+        status: null,
+        statusText: '',
+        detail,
+      };
+      lastFetchFailure = failure;
+      throw new Error(formatFetchFailure(failure));
+    }
+
+    const isStrictAsset = STRICT_ASSET_EXT_RE.test(url);
+    const contentType = response.headers.get('content-type') || '';
+
+    if (!response.ok) {
+      const failure: FetchFailureInfo = {
+        url: response.url || url,
+        status: response.status,
+        statusText: response.statusText,
+      };
+      lastFetchFailure = failure;
+
+      // Fail immediately with URL + HTTP status for required runtime/model/voice
+      // assets so error pages cannot be cached or parsed as WASM/JS/weights.
+      if (isStrictAsset) {
+        throw new Error(formatFetchFailure(failure));
+      }
+      return response;
+    }
+
+    // Detect SPA fallback returning index.html for a binary or module asset.
+    if (isStrictAsset && contentType.toLowerCase().includes('text/html')) {
+      const failure: FetchFailureInfo = {
+        url: response.url || url,
+        status: response.status,
+        statusText: response.statusText,
+        detail: `unexpected Content-Type "${contentType}" (server returned HTML instead of asset)`,
+      };
+      lastFetchFailure = failure;
+      throw new Error(formatFetchFailure(failure));
+    }
+
+    return response;
+  };
+}
+
+function formatWorkerError(err: unknown): string {
+  const baseMessage =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+      ? err
+      : 'An unexpected error occurred in the local speech engine.';
+
+  if (
+    lastFetchFailure &&
+    !baseMessage.includes(lastFetchFailure.url) &&
+    /failed to fetch|load failed|networkerror|fetch/i.test(baseMessage)
+  ) {
+    return `${formatFetchFailure(lastFetchFailure)} [original error: ${baseMessage}]`;
+  }
+
+  return baseMessage;
+}
+
+function configureOrtWasmPaths(env: {
+  wasmPaths?: string | { mjs?: string | URL; wasm?: string | URL };
+}): void {
+  const origin = self.location?.origin;
+  if (origin && origin !== 'null') {
+    const ortBaseUrl = new URL('/ort/', origin).href;
+    env.wasmPaths = {
+      mjs: `${ortBaseUrl}ort-wasm-simd-threaded.jsep.mjs`,
+      wasm: `${ortBaseUrl}ort-wasm-simd-threaded.jsep.wasm`,
+    };
+  } else {
+    env.wasmPaths = FALLBACK_CDN_WASM_PATHS;
+  }
+}
+
+installFetchDiagnostics();
 
 const workerScope = self as unknown as {
   postMessage: (message: unknown, transfer?: Transferable[]) => void;
@@ -188,7 +319,8 @@ async function ensureModelLoaded(
 
       // Dynamic import ensures the Kokoro & Transformers bundle is lazy-loaded
       // and never downloaded until the user requests speech generation.
-      const { KokoroTTS } = await import('kokoro-js');
+      const { KokoroTTS, env } = await import('kokoro-js');
+      configureOrtWasmPaths(env);
 
       const instance = (await KokoroTTS.from_pretrained(KOKORO_MODEL_ID, {
         dtype,
@@ -237,6 +369,8 @@ async function ensureModelLoaded(
       return instance;
     };
 
+    lastFetchFailure = null;
+
     try {
       if (targetBackend === 'webgpu' && !webgpuAvailable && backendPreference === 'webgpu') {
         throw new Error('WebGPU is not supported in this browser. Switch backend to Auto or WASM in Settings.');
@@ -250,11 +384,13 @@ async function ensureModelLoaded(
       // Automatic fallback from WebGPU to WASM when backendPreference is 'auto'
       if (backendPreference === 'auto' && targetBackend === 'webgpu') {
         const fallbackDtype = pickDtype(dtypePreference, 'wasm');
+        const webgpuReason = formatWorkerError(err);
+        lastFetchFailure = null;
         for (const key of Object.keys(files)) delete files[key];
         workerScope.postMessage({
           type: 'model-progress',
           payload: {
-            message: `WebGPU unavailable (${err instanceof Error ? err.message : 'fallback'}). Switching to WebAssembly (${fallbackDtype})...`,
+            message: `WebGPU unavailable (${webgpuReason}). Switching to WebAssembly (${fallbackDtype})...`,
             overallProgress: 5,
             loadedBytes: 0,
             totalBytes: 0,
@@ -310,6 +446,7 @@ workerScope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
     if (msg.type === 'generate') {
       cancelledRequestId = null;
+      lastFetchFailure = null;
       await ensureModelLoaded(msg.backendPreference, msg.dtypePreference);
 
       if (!ttsInstance || !loadedBackend || !loadedDtype) {
@@ -367,12 +504,7 @@ workerScope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       );
     }
   } catch (err) {
-    const errorMessage =
-      err instanceof Error
-        ? err.message
-        : typeof err === 'string'
-        ? err
-        : 'An unexpected error occurred in the local speech engine.';
+    const errorMessage = formatWorkerError(err);
 
     if (msg.type === 'generate') {
       workerScope.postMessage({
