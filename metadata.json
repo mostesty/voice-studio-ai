@@ -1,0 +1,6 @@
+{
+  "name": "Resonance",
+  "description": "Local, open-source AI text-to-speech studio powered by Kokoro-82M running directly in your browser via WebGPU and WebAssembly.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
