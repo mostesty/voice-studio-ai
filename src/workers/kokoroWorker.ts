@@ -7,6 +7,8 @@ import type {
 } from '../types/tts';
 
 const KOKORO_MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
+const HF_ALLOWED_ORIGIN = 'https://huggingface.co';
+const HF_ALLOWED_PREFIX = `/${KOKORO_MODEL_ID}/`;
 const FALLBACK_CDN_WASM_PATHS =
   'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1/dist/';
 const STRICT_ASSET_EXT_RE = /\.(wasm|mjs|js|onnx|bin)(?:$|\?)/i;
@@ -25,6 +27,25 @@ function extractRequestUrl(input: RequestInfo | URL): string {
   if (typeof input === 'string') return input;
   if (input instanceof URL) return input.href;
   return input.url;
+}
+
+function rewriteHuggingFaceUrl(absoluteUrl: string): string {
+  const origin = self.location?.origin;
+  if (!origin || origin === 'null') return absoluteUrl;
+
+  try {
+    const parsed = new URL(absoluteUrl);
+    if (
+      parsed.origin === HF_ALLOWED_ORIGIN &&
+      parsed.pathname.startsWith(HF_ALLOWED_PREFIX)
+    ) {
+      return `${origin}/hf${parsed.pathname}${parsed.search}`;
+    }
+  } catch {
+    // Leave unparseable URLs unchanged
+  }
+
+  return absoluteUrl;
 }
 
 function formatFetchFailure(info: FetchFailureInfo): string {
@@ -53,13 +74,30 @@ function installFetchDiagnostics(): void {
       // Keep rawUrl if relative resolution fails
     }
 
+    // kokoro-js does not expose Transformers.js env.remoteHost and hardcodes
+    // voices/*.bin URLs to huggingface.co, so route matching Kokoro requests
+    // through our same-origin /hf/ proxy here (preserving remotePathTemplate).
+    const targetUrl = rewriteHuggingFaceUrl(url);
+    const fetchInput: RequestInfo | URL =
+      targetUrl !== url
+        ? input instanceof Request
+          ? new Request(targetUrl, {
+              method: input.method,
+              headers: input.headers,
+              signal: input.signal,
+              cache: input.cache,
+              credentials: 'same-origin',
+            })
+          : targetUrl
+        : input;
+
     let response: Response;
     try {
-      response = await originalFetch(input, init);
+      response = await originalFetch(fetchInput, init);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       const failure: FetchFailureInfo = {
-        url,
+        url: targetUrl,
         status: null,
         statusText: '',
         detail,
@@ -68,12 +106,12 @@ function installFetchDiagnostics(): void {
       throw new Error(formatFetchFailure(failure));
     }
 
-    const isStrictAsset = STRICT_ASSET_EXT_RE.test(url);
+    const isStrictAsset = STRICT_ASSET_EXT_RE.test(targetUrl);
     const contentType = response.headers.get('content-type') || '';
 
     if (!response.ok) {
       const failure: FetchFailureInfo = {
-        url: response.url || url,
+        url: response.url || targetUrl,
         status: response.status,
         statusText: response.statusText,
       };
@@ -90,7 +128,7 @@ function installFetchDiagnostics(): void {
     // Detect SPA fallback returning index.html for a binary or module asset.
     if (isStrictAsset && contentType.toLowerCase().includes('text/html')) {
       const failure: FetchFailureInfo = {
-        url: response.url || url,
+        url: response.url || targetUrl,
         status: response.status,
         statusText: response.statusText,
         detail: `unexpected Content-Type "${contentType}" (server returned HTML instead of asset)`,

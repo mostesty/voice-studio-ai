@@ -14,14 +14,15 @@ This repository includes `wrangler.jsonc` configured for Cloudflare Workers Stat
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
-    "not_found_handling": "none"
+    "not_found_handling": "none",
+    "run_worker_first": ["/hf/*"]
   }
 }
 ```
 
 - **Build command:** `bun run build` (or `npm run build`)
 - **Deploy command:** `npx wrangler deploy`
-- **SPA Routing:** Existing static assets (including `/ort/ort-wasm-simd-threaded.jsep.wasm` and `/ort/ort-wasm-simd-threaded.jsep.mjs`) are served directly by Cloudflare Workers Static Assets. Missing `.wasm`, `.js`, `.mjs`, `.onnx`, and other static asset paths return a real `404` via `worker.js` instead of `index.html`, while navigation routes fall back to `/`. Do **not** add a `public/_redirects` catch-all rule (`/* /index.html 200`), which triggers Cloudflare error `100324`.
+- **SPA Routing & Model Proxy:** Existing static assets (including `/ort/ort-wasm-simd-threaded.jsep.wasm` and `/ort/ort-wasm-simd-threaded.jsep.mjs`) are served directly by Cloudflare Workers Static Assets without invoking `worker.js`. Requests to `/hf/*` invoke `worker.js` first to stream public `onnx-community/Kokoro-82M-v1.0-ONNX/` files from Hugging Face on the same origin (avoiding CORS blocks). Missing `.wasm`, `.js`, `.mjs`, `.onnx`, and other static asset paths return a real `404` via `worker.js` instead of `index.html`, while navigation routes fall back to `/`. Do **not** add a `public/_redirects` catch-all rule (`/* /index.html 200`), which triggers Cloudflare error `100324`.
 - **Important:** Make sure `"name"` in `wrangler.jsonc` matches the Worker name in your Cloudflare Dashboard.
 
 ## Option 2: Cloudflare Pages

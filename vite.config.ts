@@ -2,6 +2,8 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
+import {Readable} from 'node:stream';
+import type {ReadableStream as NodeReadableStream} from 'node:stream/web';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
@@ -57,6 +59,111 @@ export default defineConfig(() => {
             );
             res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
             fs.createReadStream(filePath).pipe(res);
+          });
+
+          // Mirror worker.js /hf/* proxy in local dev/preview (strictly allowlisted).
+          const allowedHfPrefix = 'onnx-community/Kokoro-82M-v1.0-ONNX/';
+          server.middlewares.use('/hf', async (req, res) => {
+            if (req.method === 'OPTIONS') {
+              res.statusCode = 204;
+              res.setHeader('Access-Control-Allow-Origin', '*');
+              res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+              res.setHeader('Access-Control-Allow-Headers', 'Range');
+              res.end();
+              return;
+            }
+            if (req.method !== 'GET' && req.method !== 'HEAD') {
+              res.statusCode = 405;
+              res.setHeader('Allow', 'GET, HEAD, OPTIONS');
+              res.end('Method Not Allowed');
+              return;
+            }
+            const reqUrl = new URL(req.url || '/', 'http://localhost');
+            const rawPath = reqUrl.pathname.replace(/^\/+/, '');
+            let decodedPath = '';
+            try {
+              decodedPath = decodeURIComponent(rawPath);
+            } catch {
+              res.statusCode = 400;
+              res.end('Malformed URL encoding.');
+              return;
+            }
+            if (
+              decodedPath.includes('\\') ||
+              decodedPath.includes('\0') ||
+              rawPath.includes('\\') ||
+              /%2f|%5c/i.test(rawPath) ||
+              decodedPath.split('/').some((seg) => seg === '.' || seg === '..') ||
+              rawPath.split('/').some((seg) => seg === '.' || seg === '..')
+            ) {
+              res.statusCode = 400;
+              res.end('Invalid path.');
+              return;
+            }
+            if (!decodedPath.startsWith(allowedHfPrefix)) {
+              res.statusCode = 403;
+              res.end(`Forbidden path. Only ${allowedHfPrefix}* is allowed.`);
+              return;
+            }
+            const upstreamUrl = new URL(
+              `https://huggingface.co/${rawPath}${reqUrl.search}`
+            );
+            if (
+              upstreamUrl.origin !== 'https://huggingface.co' ||
+              !upstreamUrl.pathname.startsWith(`/${allowedHfPrefix}`)
+            ) {
+              res.statusCode = 403;
+              res.end('Forbidden upstream target.');
+              return;
+            }
+            try {
+              const headers = new Headers();
+              headers.set('User-Agent', 'Resonance-VoiceStudio/1.0');
+              for (const name of ['range', 'if-range', 'if-none-match', 'if-modified-since']) {
+                const val = req.headers[name];
+                if (typeof val === 'string') headers.set(name, val);
+              }
+              const upstream = await fetch(upstreamUrl.href, {
+                method: req.method,
+                headers,
+                redirect: 'follow',
+              });
+              res.statusCode = upstream.status;
+              res.setHeader('Access-Control-Allow-Origin', '*');
+              res.setHeader(
+                'Cache-Control',
+                upstream.ok
+                  ? 'public, max-age=86400, stale-while-revalidate=604800'
+                  : 'no-store'
+              );
+              for (const name of [
+                'content-type',
+                'content-range',
+                'accept-ranges',
+                'etag',
+                'last-modified',
+              ]) {
+                const val = upstream.headers.get(name);
+                if (val) res.setHeader(name, val);
+              }
+              const enc = upstream.headers.get('content-encoding');
+              const len = upstream.headers.get('content-length');
+              if (len && (!enc || enc.toLowerCase() === 'identity')) {
+                res.setHeader('Content-Length', len);
+              }
+              if (req.method === 'HEAD' || !upstream.body) {
+                res.end();
+                return;
+              }
+              Readable.fromWeb(upstream.body as unknown as NodeReadableStream).pipe(res);
+            } catch (err) {
+              res.statusCode = 502;
+              res.setHeader('Access-Control-Allow-Origin', '*');
+              res.setHeader('Cache-Control', 'no-store');
+              res.end(
+                `Upstream fetch failed: ${err instanceof Error ? err.message : 'Network error'}`
+              );
+            }
           });
         },
         closeBundle(error?: Error): void {
